@@ -71,7 +71,12 @@ Voir `scripts/deploy.sh`. Workflow:
 
 ## Securite
 
-- Basic Auth nginx (htpasswd `/etc/nginx/.htpasswd-transcode`), credential dans Vault `secret/transcode-spark`
+- Basic Auth nginx (htpasswd `/etc/nginx/.htpasswd-transcode`), un credential **par utilisateur** :
+  - Entrée Vault par utilisateur : `secret/transcode-<user>` avec champs `username` + `password`
+    (le client assemble `TRANSCODE_API_AUTH='<username>:<password>'`). Historique : `secret/transcode-spark`.
+  - Ajout : `ssh -t pablito@192.168.1.60 'sudo htpasswd /etc/nginx/.htpasswd-transcode <user>'`
+  - Revocation : `sudo htpasswd -D /etc/nginx/.htpasswd-transcode <user>` (pas de reload nginx)
+  - Utilisateurs actifs (2026-08-10) : `transcode` (operateur), `lazone`
 - TLS Let's Encrypt auto-renew
 - Container Docker isole (pas d'acces au reste du LAN)
 - Volume /data isole (pas de bind mount sur chemins sensibles)

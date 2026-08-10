@@ -202,6 +202,12 @@ queued → running → done
 errors: `ffmpeg exit code 234\n[lrc @ ...] Format lrc detected only with low score...`
 → usually means invalid/corrupt input.
 
+**Transient GPU failure** (observed 2026-08-10): `ffmpeg exit code 187` with
+`cuCtxCreate ... CUDA_ERROR_OUT_OF_MEMORY` in `job.error` → the GPU's unified
+memory is shared with LLM workloads and can be momentarily saturated. The job
+fails in < 1 s. **Retry the same job after 30-60 s** — the condition is
+transient (verified: 2 failures then success ~10 min later, same system load).
+
 ## 6. GET /jobs/{id}/output — Download
 
 **Pre-condition**: `job.status === 'done'` AND `job.output.ready === true`.
@@ -603,5 +609,8 @@ compatible additions, breaking changes will bump major.
 
 ---
 
-**Last verified**: 2026-05-24 — `GET /codecs` returns `[av1_nvenc, h264_nvenc, hevc_nvenc]`,
-`POST /jobs` accepts 12 GB max body, `MAX_CONCURRENT_JOBS=1` confirmed.
+**Last verified**: 2026-08-10 — E2E test OK (HEVC 720x576 30 s → H.264 480p en
+11.8 s via NVENC, download + DELETE OK). `MAX_CONCURRENT_JOBS=3` (docker-compose).
+Caveat : co-residence GPU avec vLLM → vitesse observee ~3x realtime (vs 70-109x
+aux benchmarks 2026-05-24) et `CUDA_ERROR_OUT_OF_MEMORY` transitoire possible
+(cf. section 5, retry 30-60 s).
