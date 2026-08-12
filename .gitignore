@@ -39,3 +39,4 @@ test-output/
 # Docker
 *.tar
 *.tar.gz
+app/tsconfig.tsbuildinfo
