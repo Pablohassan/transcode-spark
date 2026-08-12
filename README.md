@@ -23,12 +23,27 @@ Internet --HTTPS--> Freebox --DNAT 443--> VIP .200 -> Pi nginx .60
 
 | Dossier | Role | Tourne ou |
 |---|---|---|
-| `docker/Dockerfile` | Image multi-stage (compile ffmpeg+NVENC + runtime CUDA + Bun) | Build sur Spark A |
+| `docker/Dockerfile` | Image de BASE (compile ffmpeg+NVENC + runtime CUDA + Bun). Rare | Build sur Spark A |
+| `docker/Dockerfile.app` | Image applicative (couche de code sur la base). Build quotidien | Build sur Spark A |
 | `app/` | Code Hono+Bun (TS) dans le container | Container ffmpeg sur Spark A |
 | `waker/` | Service Bun+Hono systemd toujours up qui orchestre le container | Host Spark A (`/home/pablo/transcode-waker/`) |
 | `nginx/` | Config nginx reverse proxy | Pi nginx .60 (`/etc/nginx/sites-enabled/`) |
 | `scripts/` | Deploy + helpers + wrapper bash client | Lance depuis ton poste |
 | `docker-compose.yml` | Orchestration du container ffmpeg | Spark A |
+| `/home/pablo/transcode-data/` | Donnees (`incoming/`, `output/`, `state/`), bind-montees sur `/data` | Host Spark A |
+
+### Qui transporte les octets
+
+Le waker **ne proxifie que l'upload**. Il sert les downloads directement depuis
+`transcode-data/output/` en zero-copy (`Bun.file`), parce qu'aucune strategie de
+proxy en JS ne propage la backpressure du socket client: mesure du 2026-08-12,
+1 GB vers un client bride, RSS du proxy 1.1 GB a 2.7 GB selon la variante (identique
+en Bun 1.1.42 et 1.3.14) contre **46 MiB, plat** pour le chemin fichier-local. C'est
+ce qui a fait oom-kill le waker en plein download et livre des fichiers tronques
+sous un HTTP 200. Detail et chiffres: `serveLocalOutput()` dans `waker/src/main.ts`.
+
+Corollaire: le sens upload (client lent -> container rapide) reste proxifie sans
+risque, rien ne s'y accumule.
 
 ## Endpoints API
 

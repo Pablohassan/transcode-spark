@@ -28,6 +28,7 @@ ExecStart=/home/pablo/.local/bin/bun run src/main.ts
 # Environment variables
 Environment=BACKEND_URL=http://127.0.0.1:8001
 Environment=COMPOSE_DIR=/home/pablo/transcode-service
+Environment=DATA_HOST_DIR=/home/pablo/transcode-data
 Environment=IDLE_TIMEOUT_MIN=30
 Environment=WAKE_TIMEOUT_S=30
 Environment=LISTEN_PORT=8000
@@ -50,7 +51,16 @@ NoNewPrivileges=true
 PrivateTmp=true
 
 # Resource limits (waker ultra-leger, ces limites sont des garde-fous)
-MemoryMax=200M
+#
+# 512M (2026-08-12, waker v0.3.0): les downloads sont servis en sendfile depuis le
+# bind mount et non plus proxifies, donc le RSS ne depend plus de la taille du
+# fichier (mesure du banc: 46 MiB pour 1 GB servi a un client bride, plat).
+# Reste seulement l'upload proxifie, plat lui aussi (~110 MiB observe sur 11 GB).
+# Historique: MemoryMax=200M + download proxifie -> RSS croissant avec le volume
+# transfere -> oom-kill en plein download et fichiers tronques livres en HTTP 200
+# (incident 2026-08-12). Ne PAS remonter cette valeur si un OOM reapparait:
+# ce serait le signe qu'un flux est redevenu bufferisant — chercher la regression.
+MemoryMax=512M
 TasksMax=64
 LimitNOFILE=4096
 

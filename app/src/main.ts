@@ -10,7 +10,7 @@
  *   GET  /jobs/{id}/output  streaming download du fichier transcode
  *   DELETE /jobs/{id}  cleanup (kill ffmpeg, delete files)
  */
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { logger } from 'hono/logger'
 import busboy from 'busboy'
 import { randomUUID } from 'node:crypto'
@@ -25,11 +25,12 @@ import {
   listJobs,
   exportJobForApi,
   config,
+  activeStagingPaths,
   type TargetCodec,
   type JobParams,
 } from './jobs.ts'
 
-const VERSION = '0.3.1'
+const VERSION = '0.4.0'
 // 24 GB (2026-08-12): possible depuis l'upload streaming (memoire constante).
 // Doit rester aligne avec nginx client_max_body_size et waker maxRequestBodySize.
 const MAX_UPLOAD_BYTES = 24 * 1024 * 1024 * 1024
@@ -130,11 +131,6 @@ app.get('/codecs', async (c) => {
  *   audio_stream       'auto' ou index numerique                  (defaut: auto)
  */
 app.post('/jobs', async (c) => {
-  // Parse multipart en STREAMING (busboy): le fichier est ecrit sur disque au fil
-  // de l'eau, chunk par chunk -> RSS constant (~50 MB) quelle que soit sa taille.
-  // L'ancien `await c.req.formData()` bufferisait tout l'upload en RAM: un film
-  // de 10-12 GB depassait la mem_limit du container -> oom-kill cgroup du process
-  // bun en plein upload -> 502 proxy_error ConnectionRefused (incident 2026-08-12).
   const contentType = c.req.header('content-type') ?? ''
   if (!contentType.toLowerCase().includes('multipart/form-data')) {
     return c.json({ error: 'invalid_multipart', detail: 'expected multipart/form-data' }, 400)
@@ -143,8 +139,29 @@ app.post('/jobs', async (c) => {
     return c.json({ error: 'invalid_multipart', detail: 'empty request body' }, 400)
   }
 
-  const fields: Record<string, string> = {}
   const stagedPath = `${config.DATA_DIR}/incoming/upload-${randomUUID()}.part`
+  // Le staging n'appartient encore a aucun job (celui-ci n'est cree qu'une fois le
+  // fichier entierement recu): sans ce marqueur, cleanupOrphanFiles pourrait
+  // l'effacer en plein upload — un transfert de 24 GB dure plusieurs heures.
+  activeStagingPaths.add(stagedPath)
+  try {
+    return await ingestUpload(c, contentType, stagedPath)
+  } finally {
+    activeStagingPaths.delete(stagedPath)
+  }
+})
+
+/**
+ * Corps de POST /jobs: parse multipart en STREAMING (busboy) -> validation -> job.
+ *
+ * Le fichier est ecrit sur disque au fil de l'eau, chunk par chunk -> RSS constant
+ * (~50 MB) quelle que soit sa taille. L'ancien `await c.req.formData()` bufferisait
+ * tout l'upload en RAM: un film de 10-12 GB depassait la mem_limit du container ->
+ * oom-kill cgroup du process bun en plein upload -> 502 proxy_error
+ * ConnectionRefused (incident 2026-08-12).
+ */
+async function ingestUpload(c: Context, contentType: string, stagedPath: string): Promise<Response> {
+  const fields: Record<string, string> = {}
   let originalFilename: string | undefined
   let truncated = false
 
@@ -270,7 +287,7 @@ app.post('/jobs', async (c) => {
       500,
     )
   }
-})
+}
 
 app.get('/jobs', (c) => {
   return c.json({

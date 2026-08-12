@@ -8,7 +8,9 @@ services:
   ffmpeg:
     build:
       context: .
-      dockerfile: docker/Dockerfile
+      # Build applicatif seul (couche de code par-dessus transcode-ffmpeg:base).
+      # Pour reconstruire ffmpeg/CUDA/Bun: docker/Dockerfile, cf. son en-tete.
+      dockerfile: docker/Dockerfile.app
     image: transcode-ffmpeg:latest
     container_name: transcode-ffmpeg
     restart: "no"   # Le waker gere le lifecycle, pas docker
@@ -22,12 +24,19 @@ services:
       # Test cluster A+B abandonne (gain net +4.3% insuffisant vs complexite).
       # Vrai 2x necessiterait refonte API async (queue + staging decouple).
       MAX_CONCURRENT_JOBS: "3"
-      JOB_TTL_MINUTES: "60"
+      # 12 h: le TTL doit couvrir la duree du DOWNLOAD de l'output, pas celle du
+      # transcode (24 GB a 1.4 MB/s = ~5 h). Cf. commentaire dans app/src/jobs.ts.
+      JOB_TTL_MINUTES: "720"
     ports:
       # Bind sur localhost uniquement - le waker proxy depuis .31:8000 vers 127.0.0.1:8001
       - "127.0.0.1:8001:8001"
     volumes:
-      - transcode-data:/data
+      # Bind mount (et non plus volume nomme "transcode-data", 2026-08-12): le waker
+      # tourne sur l'host et sert les downloads en sendfile directement depuis ce
+      # repertoire, ce qu'il ne peut pas faire dans /var/lib/docker/volumes (root-only).
+      # Cf. serveLocalOutput() dans waker/src/main.ts pour le pourquoi.
+      # UID 1000 des deux cotes: "transcoder" dans le container == "pablo" sur l'host.
+      - ${DATA_HOST_DIR:-/home/pablo/transcode-data}:/data
     # Acces GPU via nvidia-container-toolkit + CDI (Docker 29+)
     deploy:
       resources:
@@ -53,7 +62,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
-
-volumes:
-  transcode-data:
-    driver: local

@@ -12,7 +12,9 @@
 - **Auth**: HTTP Basic Auth (`Authorization: Basic <base64(user:password)>`)
 - **Pattern**: async jobs avec polling
 - **Workflow**: `POST /jobs` (multipart upload) → poll `GET /jobs/{id}` → `GET /jobs/{id}/output` (stream download) → `DELETE /jobs/{id}` (cleanup)
-- **Limites**: 24 GB upload max, 7200s (2h) timeout, 3 jobs concurrent serveur (queue FIFO au-dela)
+- **Limites**: 24 GB upload max, 3 jobs concurrent serveur (queue FIFO au-dela).
+  Timeouts = **inactivite** (7200s cote nginx), pas duree totale: un transfert de
+  plusieurs heures passe tant qu'il progresse. Un job termine est conserve 12 h.
 - **Performance**: ~100x realtime pour 480p H.264 NVENC (sur des sources de 60s+)
 - **⚡ Recommandation concurrence**: **PARALLEL=2-4 cote client en HTTP/1.1** (pas HTTP/2).
   HTTP/2 multiplexing + window flow control 64 KB cap le throughput upload a ~55 Mbps/stream.
@@ -213,8 +215,8 @@ transient (verified: 2 failures then success ~10 min later, same system load).
 **Pre-condition**: `job.status === 'done'` AND `job.output.ready === true`.
 
 **Response 200**: `Content-Type: video/mp4`, body is the stream of the transcoded
-file. `Content-Length` and `Content-Disposition: attachment; filename="..."`
-are set.
+file. `Content-Length`, `Accept-Ranges: bytes` and
+`Content-Disposition: attachment; filename="..."` are set.
 
 **Response 409 Conflict**: if called before `done` → `{error: 'output_not_ready', status, progress}`.
 
@@ -222,6 +224,22 @@ are set.
 
 **Streaming**: download is streamed in chunks. Use `Response.body` (a `ReadableStream`)
 or fetch-into-file pattern, do not buffer the whole response in memory.
+
+**Range / resume (206)**: the endpoint honours `Range: bytes=<start>-<end>`, and
+answers `206 Partial Content` with `Content-Range`, or `416` if the range is out of
+bounds. On a multi-GB file this matters: a download cut at 80 % resumes instead of
+restarting. With curl, `-C -` does it for you:
+
+```bash
+curl -sS -u "$TRANSCODE_API_AUTH" -C - -o output.mp4 \
+  https://transcode.agi-so.fr/jobs/$JOB_ID/output
+```
+
+**Verify what you received.** The server sends `Content-Length`; compare it with the
+size on disk before deleting the job. Until 2026-08-12 a truncated download could
+come back under a `200` (the connection dropped mid-body), so a job that "finished"
+was not proof of a complete file. That failure mode is fixed — the check is still
+the cheap way to be sure.
 
 ## 7. Complete TypeScript Client (copy-paste ready)
 
@@ -604,11 +622,17 @@ If you need to inspect or modify the server behavior:
 ## 13. Versioning
 
 Service version is exposed at `GET /` and `GET /health` (`version` field).
-Current: `0.3.0` (jobs API + streaming multipart upload: l'upload est ecrit sur
-disque au fil de l'eau, memoire constante quelle que soit la taille du fichier —
-les gros films jusqu'a 24 GB passent sans risque d'OOM serveur). No version
-negotiation header — assume backward compatible additions, breaking changes
-will bump major.
+Current: `0.4.0`. No version negotiation header — assume backward compatible
+additions, breaking changes will bump major.
+
+- `0.4.0` (2026-08-12) — transferts fiables de bout en bout sur les gros fichiers:
+  download servi en zero-copy (plus de troncature silencieuse sous un `200`),
+  `Range`/reprise, retention d'un job portee a 12 h (le TTL doit couvrir la duree
+  du *download*, pas celle du transcode), state des jobs persiste sur disque donc
+  un job survit a l'arret scale-to-zero du container, et nettoyage automatique des
+  fichiers orphelins.
+- `0.3.x` — upload multipart en streaming: ecrit sur disque au fil de l'eau,
+  memoire constante quelle que soit la taille du fichier.
 
 ---
 

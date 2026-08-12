@@ -13,7 +13,7 @@
  */
 import { spawn, type Subprocess } from 'bun'
 import { randomUUID } from 'node:crypto'
-import { mkdir, unlink, stat, rename } from 'node:fs/promises'
+import { mkdir, unlink, stat, rename, readdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
@@ -74,7 +74,20 @@ export interface Job {
 
 const DATA_DIR = process.env.DATA_DIR ?? '/data'
 const MAX_CONCURRENT_JOBS = Number(process.env.MAX_CONCURRENT_JOBS ?? '4')
-const JOB_TTL_MINUTES = Number(process.env.JOB_TTL_MINUTES ?? '60')
+/**
+ * Retention d'un job termine. 12 h et non 1 h: le TTL court la duree du DOWNLOAD,
+ * pas celle du transcode. Un output de 24 GB tire a ~1.4 MB/s (debit observe chez
+ * un client) demande ~5 h, et l'utilisateur ne lance pas forcement son download
+ * dans la minute. Le 2026-08-12, JOB_TTL_MINUTES=60 a supprime l'output du job
+ * e12963ff (4.25 GB) pendant que le client essayait encore de le recuperer.
+ */
+const JOB_TTL_MINUTES = Number(process.env.JOB_TTL_MINUTES ?? '720')
+/**
+ * Age minimum avant qu'un fichier sans job associe soit considere orphelin.
+ * Large exprès: la mtime d'un upload en cours d'ecriture bouge en permanence,
+ * donc ce seuil ne peut viser qu'un transfert totalement stale.
+ */
+const ORPHAN_MIN_AGE_MINUTES = Number(process.env.ORPHAN_MIN_AGE_MINUTES ?? '120')
 
 const incomingDir = `${DATA_DIR}/incoming`
 const outputDir = `${DATA_DIR}/output`
@@ -83,6 +96,159 @@ await mkdir(incomingDir, { recursive: true }).catch(() => {})
 await mkdir(outputDir, { recursive: true }).catch(() => {})
 
 const jobs = new Map<string, Job>()
+
+/**
+ * Chemins de staging d'uploads en cours. Un upload de 24 GB peut durer des heures
+ * sans qu'aucun job n'existe encore (le job n'est cree qu'une fois le fichier
+ * recu), donc le nettoyage des orphelins doit les epargner explicitement.
+ */
+export const activeStagingPaths = new Set<string>()
+
+// -----------------------------------------------------------------------------
+// Persistance du state
+//
+// La Map vit en RAM, et le waker arrete le container apres 30 min d'inactivite.
+// Sans persistance, l'enchainement normal "je lance un transcode, je reviens plus
+// tard chercher le fichier" perd le job: l'output existe toujours sur le disque
+// mais plus rien ne le référence, et il finit en orphelin. Un JSON atomique sur le
+// bind mount suffit — le volume de donnees est minuscule et la verite reste les
+// fichiers eux-memes, que l'on revalide a la restauration.
+// -----------------------------------------------------------------------------
+
+const stateDir = `${DATA_DIR}/state`
+const stateFile = `${stateDir}/jobs.json`
+
+let persisting = false
+let persistRequested = false
+
+/** Persiste le state, en serialisant les appels (le rename ne tolere pas de course). */
+function schedulePersist(): void {
+  if (persisting) {
+    persistRequested = true
+    return
+  }
+  persisting = true
+  void persistJobs().finally(() => {
+    persisting = false
+    if (persistRequested) {
+      persistRequested = false
+      schedulePersist()
+    }
+  })
+}
+
+async function persistJobs(): Promise<void> {
+  try {
+    const snapshot = [...jobs.values()].map(exportJobForApi)
+    // Ecriture atomique: un container tue en plein write ne doit pas laisser un
+    // JSON tronque qui ferait perdre TOUS les jobs au demarrage suivant.
+    await Bun.write(`${stateFile}.tmp`, JSON.stringify({ version: 1, savedAt: Date.now(), jobs: snapshot }))
+    await rename(`${stateFile}.tmp`, stateFile)
+  } catch (err) {
+    console.error('[state] persist failed:', err)
+  }
+}
+
+/**
+ * Recharge les jobs du process precedent, en revalidant chacun contre le disque:
+ * un job ne survit que si ses fichiers sont encore la.
+ */
+async function restoreJobs(): Promise<void> {
+  let parsed: { jobs?: Array<Omit<Job, 'proc'>> }
+  try {
+    const f = Bun.file(stateFile)
+    if (!(await f.exists())) return
+    parsed = (await f.json()) as typeof parsed
+  } catch (err) {
+    console.error('[state] fichier de state illisible, on repart a vide:', err)
+    return
+  }
+
+  let restored = 0
+  let requeued = 0
+  let failed = 0
+  for (const saved of parsed.jobs ?? []) {
+    const job = saved as Job
+    if (job.status === 'running' || job.status === 'queued') {
+      // Le ffmpeg est mort avec le container precedent. Si l'input est encore la,
+      // on peut relancer; sinon le job est definitivement perdu.
+      if (existsSync(job.inputPath)) {
+        job.status = 'queued'
+        job.progress = { percent: 0, outTimeSeconds: 0, fps: 0, speed: '0x', frame: 0 }
+        requeued++
+      } else {
+        job.status = 'failed'
+        job.error = 'interrompu par un redemarrage (fichier source absent)'
+        failed++
+      }
+    } else if (job.status === 'done' && !(job.output?.path && existsSync(job.output.path))) {
+      job.status = 'failed'
+      job.error = 'output absent du disque (TTL ou nettoyage passe par la)'
+      failed++
+    }
+    jobs.set(job.id, job)
+    restored++
+  }
+
+  if (restored > 0) {
+    console.log(
+      `[state] ${restored} job(s) restaure(s) depuis ${stateFile} ` +
+        `(${requeued} remis en queue, ${failed} marques failed)`,
+    )
+  }
+  if (requeued > 0) processQueue()
+}
+
+/**
+ * Supprime les fichiers de /data qui n'appartiennent a aucun job connu.
+ *
+ * Necessaire parce que le state des jobs vit en RAM: chaque redemarrage du
+ * container vide la Map et abandonne definitivement les fichiers correspondants,
+ * que le TTL ne peut plus voir. Constat du 2026-08-12: 19 GB accumules dans
+ * /data/incoming. Un job actif est protege par `known`, un upload en cours par
+ * activeStagingPaths ET par sa mtime (elle bouge a chaque chunk ecrit).
+ */
+export async function cleanupOrphanFiles(reason: string): Promise<{ removed: number; bytes: number }> {
+  const known = new Set<string>(activeStagingPaths)
+  for (const job of jobs.values()) {
+    known.add(job.inputPath)
+    if (job.output?.path) known.add(job.output.path)
+    known.add(`${outputDir}/${job.id}.progress`)
+  }
+
+  const now = Date.now()
+  let removed = 0
+  let bytes = 0
+  for (const dir of [incomingDir, outputDir]) {
+    let entries: string[]
+    try {
+      entries = await readdir(dir)
+    } catch {
+      continue
+    }
+    for (const name of entries) {
+      const full = `${dir}/${name}`
+      if (known.has(full)) continue
+      try {
+        const s = await stat(full)
+        if (!s.isFile()) continue
+        if (now - s.mtimeMs < ORPHAN_MIN_AGE_MINUTES * 60_000) continue
+        await unlink(full)
+        removed++
+        bytes += s.size
+      } catch {
+        // course avec un autre nettoyage ou fichier deja parti: sans consequence
+      }
+    }
+  }
+  if (removed > 0) {
+    console.log(
+      `[cleanup:${reason}] ${removed} fichier(s) orphelin(s) supprime(s), ` +
+        `${(bytes / 1e9).toFixed(2)} GB liberes`,
+    )
+  }
+  return { removed, bytes }
+}
 
 export function listJobs(): Job[] {
   return [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt)
@@ -227,6 +393,8 @@ async function startFfmpeg(job: Job): Promise<void> {
 
   job.output = { path: outPath, sizeBytes: 0, ready: false }
 
+  schedulePersist()
+
   const args = buildFfmpegArgs(job, outPath, progressPath)
   console.log(`[job ${job.id}] spawn: ffmpeg ${args.join(' ')}`)
 
@@ -300,6 +468,7 @@ async function startFfmpeg(job: Job): Promise<void> {
 
     // Cleanup progress file
     await unlink(progressPath).catch(() => {})
+    schedulePersist()
 
     // Lance le job suivant en queue
     processQueue()
@@ -363,6 +532,7 @@ export async function createJob(opts: {
     progress: { percent: 0, outTimeSeconds: 0, fps: 0, speed: '0x', frame: 0 },
   }
   jobs.set(id, job)
+  schedulePersist()
 
   processQueue()
 
@@ -385,11 +555,13 @@ export async function deleteJob(id: string): Promise<boolean> {
   if (job.output?.path) await unlink(job.output.path).catch(() => {})
   await unlink(`${outputDir}/${id}.progress`).catch(() => {})
   jobs.delete(id)
+  schedulePersist()
   return true
 }
 
 /**
- * Background: nettoie les jobs terminés depuis > JOB_TTL_MINUTES.
+ * Background: nettoie les jobs terminés depuis > JOB_TTL_MINUTES, puis les
+ * fichiers orphelins (jobs perdus par un redemarrage precedent).
  * Tick toutes les 5 min.
  */
 setInterval(async () => {
@@ -405,7 +577,17 @@ setInterval(async () => {
       await deleteJob(job.id).catch(() => {})
     }
   }
+  await cleanupOrphanFiles('periodic').catch(() => {})
+  schedulePersist()
 }, 5 * 60 * 1000)
+
+// Sequence de demarrage: restaurer AVANT de nettoyer. Dans l'autre sens, le
+// nettoyage prendrait les fichiers des jobs restaures pour des orphelins.
+void (async () => {
+  await mkdir(stateDir, { recursive: true }).catch(() => {})
+  await restoreJobs()
+  await cleanupOrphanFiles('boot').catch((err) => console.error('[cleanup:boot] failed:', err))
+})()
 
 export function exportJobForApi(job: Job): Omit<Job, 'proc'> {
   const { proc, ...safe } = job
