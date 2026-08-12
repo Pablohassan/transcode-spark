@@ -499,5 +499,7 @@ export default {
   port: LISTEN_PORT,
   fetch: app.fetch,
   idleTimeout: 0,
-  maxRequestBodySize: 12 * 1024 * 1024 * 1024,
+  // 24 GB (2026-08-12): aligne avec nginx client_max_body_size et l'app (v0.3.1+,
+  // upload streaming -> memoire constante quelle que soit la taille du fichier).
+  maxRequestBodySize: 24 * 1024 * 1024 * 1024,
 }

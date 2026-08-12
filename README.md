@@ -48,8 +48,8 @@ GET    /waker/status           etat detaille waker + container
 - 1 Spark + `MAX_CONCURRENT_JOBS=3` + PARALLEL=4 client = **3.28-3.42 OK/min** sur 576p PAL -> H.264 480p
 - Upload moyen 13 s/fichier, wall median 60 s/fichier
 - Client wrapper bash force HTTP/1.1 (gain x7.8 sur upload concurrent vs HTTP/2)
-- nginx: `client_max_body_size 12G`, rate limit 600 r/m burst 50
-- Waker: `maxRequestBodySize 12 GB` (override Bun default 128 MB)
+- nginx: `client_max_body_size 24G`, rate limit 600 r/m burst 50
+- Waker: `maxRequestBodySize 24 GB` (override Bun default 128 MB)
 
 ## Scale-to-zero
 
@@ -80,7 +80,7 @@ Voir `scripts/deploy.sh`. Workflow:
 - TLS Let's Encrypt auto-renew
 - Container Docker isole (pas d'acces au reste du LAN)
 - Volume /data isole (pas de bind mount sur chemins sensibles)
-- Quota: `client_max_body_size 12G`, `proxy_read_timeout 7200s`
+- Quota: `client_max_body_size 24G`, `proxy_read_timeout 7200s`
 
 ## Code cluster A+B (dormant)
 

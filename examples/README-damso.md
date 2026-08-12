@@ -190,7 +190,7 @@ encode_one() {
 
 ## Limites du service
 
-- **Upload max**: 12 GB par fichier
+- **Upload max**: 24 GB par fichier
 - **Timeout**: 7200s (2h) cote nginx, suffit pour transcode de Blu-ray
 - **Concurrent jobs serveur**: 1 (la queue stocke les suivants)
 - **Codecs sortie**: `h264_nvenc`, `hevc_nvenc`, `av1_nvenc`

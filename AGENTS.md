@@ -12,7 +12,7 @@
 - **Auth**: HTTP Basic Auth (`Authorization: Basic <base64(user:password)>`)
 - **Pattern**: async jobs avec polling
 - **Workflow**: `POST /jobs` (multipart upload) → poll `GET /jobs/{id}` → `GET /jobs/{id}/output` (stream download) → `DELETE /jobs/{id}` (cleanup)
-- **Limites**: 12 GB upload max, 7200s (2h) timeout, 3 jobs concurrent serveur (queue FIFO au-dela)
+- **Limites**: 24 GB upload max, 7200s (2h) timeout, 3 jobs concurrent serveur (queue FIFO au-dela)
 - **Performance**: ~100x realtime pour 480p H.264 NVENC (sur des sources de 60s+)
 - **⚡ Recommandation concurrence**: **PARALLEL=2-4 cote client en HTTP/1.1** (pas HTTP/2).
   HTTP/2 multiplexing + window flow control 64 KB cap le throughput upload a ~55 Mbps/stream.
@@ -507,7 +507,7 @@ curl -sS -u "$TRANSCODE_API_AUTH" -X DELETE https://transcode.agi-so.fr/jobs/$JO
 | `401 Unauthorized` | Bad Basic Auth credentials | **No** — fix auth |
 | `404 Not Found` | Job doesn't exist or expired | **No** |
 | `409 Conflict` | Output not ready yet (poll instead) | Wait & poll |
-| `413 Payload Too Large` | File > 12 GB | **No** — split source |
+| `413 Payload Too Large` | File > 24 GB | **No** — split source |
 | `429 Too Many Requests` | nginx rate limit (600/min/IP = 10/sec sustain, burst 50) | **Yes** with backoff |
 | `500 Internal Server Error` | Server fault (ffprobe failed, etc.) | Maybe — check response body |
 | `502 Bad Gateway` | nginx → backend down (waker cold-starting?) | **Yes** with 2-10s backoff |
@@ -606,7 +606,7 @@ If you need to inspect or modify the server behavior:
 Service version is exposed at `GET /` and `GET /health` (`version` field).
 Current: `0.3.0` (jobs API + streaming multipart upload: l'upload est ecrit sur
 disque au fil de l'eau, memoire constante quelle que soit la taille du fichier —
-les gros films jusqu'a 12 GB passent sans risque d'OOM serveur). No version
+les gros films jusqu'a 24 GB passent sans risque d'OOM serveur). No version
 negotiation header — assume backward compatible additions, breaking changes
 will bump major.
 

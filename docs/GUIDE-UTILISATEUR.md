@@ -6,7 +6,7 @@
 ## Ce que fait le service
 
 `https://transcode.agi-so.fr` est une API REST qui transcode des fichiers vidéo
-sur GPU NVIDIA (NVENC). Vous envoyez un fichier (jusqu'à 12 GB), le serveur le
+sur GPU NVIDIA (NVENC). Vous envoyez un fichier (jusqu'à 24 GB), le serveur le
 convertit (H.264, HEVC ou AV1), vous téléchargez le résultat. C'est
 particulièrement rapide pour de la conversion en série (batch d'épisodes,
 archives) : de l'ordre de 10 à 100× temps réel selon le contenu.
@@ -98,7 +98,7 @@ Règles générales :
   vos fichiers s'uploadent pendant que les précédents transcodent.
 - **Supprimez vos jobs** après téléchargement (étape 4) : le disque du serveur
   n'est pas infini, et les jobs sont purgés d'office après 60 min.
-- **Limites** : 12 GB par fichier, 600 requêtes/min, timeout 2 h par job.
+- **Limites** : 24 GB par fichier, 600 requêtes/min, timeout 2 h par job.
 
 ## Erreurs courantes et quoi faire
 
@@ -106,7 +106,7 @@ Règles générales :
 |---|---|---|
 | `401` | Identifiant incorrect | Vérifier `TRANSCODE_API_AUTH` (format `user:password`) |
 | `502` / `503` au premier appel | Démarrage à froid : le service s'éteint après 30 min d'inactivité | Réessayer une fois après 2 s — le premier appel le réveille (~1 s) |
-| `413` | Fichier > 12 GB | Découper le fichier source |
+| `413` | Fichier > 24 GB | Découper le fichier source |
 | `429` | Trop de requêtes | Ralentir le polling (2-5 s entre chaque) |
 | `status: failed` avec `CUDA_ERROR_OUT_OF_MEMORY` dans `error` | Le GPU est partagé avec d'autres charges ; ponctuellement saturé | **Relancer le même job** après 30-60 s — l'échec est transitoire |
 | `status: failed` avec autre message ffmpeg | Fichier source illisible ou corrompu | Vérifier le fichier avec `ffprobe` en local |

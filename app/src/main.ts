@@ -29,8 +29,10 @@ import {
   type JobParams,
 } from './jobs.ts'
 
-const VERSION = '0.3.0'
-const MAX_UPLOAD_BYTES = 12 * 1024 * 1024 * 1024
+const VERSION = '0.3.1'
+// 24 GB (2026-08-12): possible depuis l'upload streaming (memoire constante).
+// Doit rester aligne avec nginx client_max_body_size et waker maxRequestBodySize.
+const MAX_UPLOAD_BYTES = 24 * 1024 * 1024 * 1024
 const app = new Hono()
 app.use('*', logger())
 
@@ -335,8 +337,8 @@ export default {
   fetch: app.fetch,
   // Disable Bun idle timeout for long uploads/downloads
   idleTimeout: 0,
-  // 12 GB max body (mirror nginx config client_max_body_size)
-  maxRequestBodySize: 12 * 1024 * 1024 * 1024,
+  // 24 GB max body (mirror nginx config client_max_body_size)
+  maxRequestBodySize: 24 * 1024 * 1024 * 1024,
 }
 
 console.log(`[transcode-service v${VERSION}] listening on :8001 (Bun ${Bun.version})`)
