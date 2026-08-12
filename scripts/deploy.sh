@@ -26,6 +26,16 @@ rsync -avz --delete \
     "${REPO_DIR}/" \
     "${SPARK}:${REMOTE_DIR}/"
 
+# ATTENTION: le waker systemd s'execute depuis /home/pablo/transcode-waker/
+# (WorkingDirectory de l'unite), PAS depuis ${REMOTE_DIR}/waker/. Sans ce sync,
+# un restart relance l'ancien code (piege rencontre le 2026-08-12).
+echo "==> rsync waker -> ${SPARK}:/home/pablo/transcode-waker/src/"
+rsync -avz \
+    -e "ssh -J ${BASTION} -o ConnectTimeout=10" \
+    "${REPO_DIR}/waker/src/" \
+    "${SPARK}:/home/pablo/transcode-waker/src/"
+echo "==> Si le waker a change: ssh -t ${SPARK} 'sudo systemctl restart transcode-waker'"
+
 case "${ACTION}" in
     sync)
         echo "==> Sync docs publiques vers Pi nginx (${PI_DOC_DIR})"
