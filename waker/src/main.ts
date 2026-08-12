@@ -89,7 +89,9 @@ function etaForNode(
 
 async function isBackendHealthy(): Promise<boolean> {
   try {
-    const res = await fetch(`${BACKEND_URL}/health`, { signal: AbortSignal.timeout(2000) })
+    // 5s (etait 2s): pendant un gros upload/parse, l'app peut repondre lentement;
+    // 2s faisait flapper "backend lost/recovered" dans les logs sans vraie panne.
+    const res = await fetch(`${BACKEND_URL}/health`, { signal: AbortSignal.timeout(5000) })
     return res.ok
   } catch {
     return false
@@ -224,6 +226,10 @@ async function proxyTo(targetUrl: string, c: Context): Promise<Response> {
     body: ['GET', 'HEAD'].includes(c.req.method) ? undefined : c.req.raw.body,
     // @ts-ignore — Bun-specific: duplex pour streaming body
     duplex: 'half',
+    // Timeout explicite 2h (aligne nginx proxy_read_timeout). Sans lui, Bun
+    // applique son timeout fetch par defaut qui coupait les tres longs uploads
+    // (AbortError apres ~13 min observe le 2026-08-12, -> 502 cote client).
+    signal: AbortSignal.timeout(7_200_000),
   })
   return new Response(res.body, {
     status: res.status,

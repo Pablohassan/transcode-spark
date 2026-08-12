@@ -13,7 +13,7 @@
  */
 import { spawn, type Subprocess } from 'bun'
 import { randomUUID } from 'node:crypto'
-import { mkdir, unlink, stat } from 'node:fs/promises'
+import { mkdir, unlink, stat, rename } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
@@ -323,20 +323,20 @@ function processQueue(): void {
 }
 
 /**
- * Cree un job et stream le file body vers /data/incoming/<id>.<ext>
+ * Cree un job depuis un fichier deja ecrit sur disque par le handler HTTP
+ * (parse multipart en streaming -> staging file). Le fichier est rename
+ * (atomique, meme volume /data) vers /data/incoming/<id>.<ext>.
  */
 export async function createJob(opts: {
-  file: File
+  stagedPath: string
+  filename: string
   params: JobParams
 }): Promise<Job> {
   const id = randomUUID()
-  const ext = opts.file.name.includes('.') ? opts.file.name.split('.').pop() : 'bin'
+  const ext = opts.filename.includes('.') ? opts.filename.split('.').pop() : 'bin'
   const inputPath = `${incomingDir}/${id}.${ext}`
 
-  // Streaming write (Bun.write avec Blob/File streame en interne, pas de
-  // bufferisation RAM. Attention: file.stream() serialiserait en "[object ReadableStream]"
-  // car Bun.write ne stream pas correctement un ReadableStream brut)
-  await Bun.write(inputPath, opts.file)
+  await rename(opts.stagedPath, inputPath)
 
   const sizeBytes = (await stat(inputPath)).size
 
@@ -354,7 +354,7 @@ export async function createJob(opts: {
     status: 'queued',
     createdAt: Date.now(),
     input: {
-      filename: opts.file.name,
+      filename: opts.filename,
       sizeBytes,
       ...probed,
     },

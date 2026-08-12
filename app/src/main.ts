@@ -12,6 +12,12 @@
  */
 import { Hono } from 'hono'
 import { logger } from 'hono/logger'
+import busboy from 'busboy'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { createWriteStream } from 'node:fs'
+import { unlink, stat } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
 import {
   createJob,
   deleteJob,
@@ -23,7 +29,8 @@ import {
   type JobParams,
 } from './jobs.ts'
 
-const VERSION = '0.2.0'
+const VERSION = '0.3.0'
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024 * 1024
 const app = new Hono()
 app.use('*', logger())
 
@@ -121,57 +128,123 @@ app.get('/codecs', async (c) => {
  *   audio_stream       'auto' ou index numerique                  (defaut: auto)
  */
 app.post('/jobs', async (c) => {
-  let formData: FormData
+  // Parse multipart en STREAMING (busboy): le fichier est ecrit sur disque au fil
+  // de l'eau, chunk par chunk -> RSS constant (~50 MB) quelle que soit sa taille.
+  // L'ancien `await c.req.formData()` bufferisait tout l'upload en RAM: un film
+  // de 10-12 GB depassait la mem_limit du container -> oom-kill cgroup du process
+  // bun en plein upload -> 502 proxy_error ConnectionRefused (incident 2026-08-12).
+  const contentType = c.req.header('content-type') ?? ''
+  if (!contentType.toLowerCase().includes('multipart/form-data')) {
+    return c.json({ error: 'invalid_multipart', detail: 'expected multipart/form-data' }, 400)
+  }
+  if (!c.req.raw.body) {
+    return c.json({ error: 'invalid_multipart', detail: 'empty request body' }, 400)
+  }
+
+  const fields: Record<string, string> = {}
+  const stagedPath = `${config.DATA_DIR}/incoming/upload-${randomUUID()}.part`
+  let originalFilename: string | undefined
+  let truncated = false
+
   try {
-    formData = await c.req.formData()
+    await new Promise<void>((resolve, reject) => {
+      const bb = busboy({
+        headers: { 'content-type': contentType },
+        limits: { files: 1, fileSize: MAX_UPLOAD_BYTES, fields: 32, fieldSize: 4096 },
+      })
+      let filePipeline: Promise<void> | null = null
+
+      bb.on('field', (name, value) => {
+        fields[name] = value
+      })
+      bb.on('file', (name, stream, info) => {
+        if (name !== 'file' || filePipeline) {
+          stream.resume() // drain les parts inattendues sans les stocker
+          return
+        }
+        originalFilename = info.filename || 'input.bin'
+        stream.on('limit', () => {
+          truncated = true
+        })
+        filePipeline = pipeline(stream, createWriteStream(stagedPath))
+      })
+      bb.on('error', reject)
+      bb.on('close', () => {
+        ;(filePipeline ?? Promise.resolve()).then(resolve, reject)
+      })
+      // Consommation PULL explicite du body: on ne lit le chunk suivant qu'apres
+      // que busboy a accepte le precedent (write() false -> attendre 'drain').
+      // Ne PAS remplacer par Readable.fromWeb(...).pipe(bb): la backpressure ne
+      // se propage pas a travers le pont web->node de Bun et le body entier
+      // s'accumule en RAM (mesure: RSS 12.2 GB pour un upload de 11.5 GB).
+      ;(async () => {
+        const reader = (c.req.raw.body as ReadableStream<Uint8Array>).getReader()
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value && value.length > 0 && !bb.write(value)) {
+              await once(bb, 'drain')
+            }
+          }
+          bb.end()
+        } catch (err) {
+          bb.destroy(err instanceof Error ? err : new Error(String(err)))
+          reject(err)
+        }
+      })()
+    })
   } catch (err) {
+    await unlink(stagedPath).catch(() => {})
     return c.json({ error: 'invalid_multipart', detail: String(err) }, 400)
   }
 
-  const file = formData.get('file')
-  if (!(file instanceof File) || file.size === 0) {
+  if (truncated) {
+    await unlink(stagedPath).catch(() => {})
+    return c.json({ error: 'payload_too_large', max_bytes: MAX_UPLOAD_BYTES }, 413)
+  }
+  const stagedSize = originalFilename
+    ? await stat(stagedPath).then((s) => s.size).catch(() => 0)
+    : 0
+  if (!originalFilename || stagedSize === 0) {
+    await unlink(stagedPath).catch(() => {})
     return c.json({ error: 'missing_file', detail: 'multipart field "file" required' }, 400)
   }
 
   // Parse params
-  const targetCodec = (formData.get('target_codec') as string | null) ?? 'h264_nvenc'
-  const targetHeightRaw = (formData.get('target_height') as string | null) ?? '720'
-  const preset = (formData.get('preset') as string | null) ?? 'p4'
-  const cqRaw = (formData.get('cq') as string | null) ?? '23'
-  const targetBitrate = (formData.get('target_bitrate') as string | null) || undefined
-  const audioMode = (formData.get('audio_mode') as string | null) ?? 'auto'
-  const audioBitrate = (formData.get('audio_bitrate') as string | null) ?? '128k'
-  const audioStream = (formData.get('audio_stream') as string | null) ?? 'auto'
+  const targetCodec = fields.target_codec ?? 'h264_nvenc'
+  const targetHeightRaw = fields.target_height ?? '720'
+  const preset = fields.preset ?? 'p4'
+  const cqRaw = fields.cq ?? '23'
+  const targetBitrate = fields.target_bitrate || undefined
+  const audioMode = fields.audio_mode ?? 'auto'
+  const audioBitrate = fields.audio_bitrate ?? '128k'
+  const audioStream = fields.audio_stream ?? 'auto'
 
-  // Validation
+  // Validation (le fichier est deja stage sur disque -> unlink sur chaque rejet)
+  const rejectStaged = async (body: Record<string, unknown>) => {
+    await unlink(stagedPath).catch(() => {})
+    return c.json(body, 400)
+  }
   if (!VALID_CODECS.includes(targetCodec as TargetCodec)) {
-    return c.json(
-      { error: 'invalid_target_codec', allowed: VALID_CODECS, got: targetCodec },
-      400,
-    )
+    return rejectStaged({ error: 'invalid_target_codec', allowed: VALID_CODECS, got: targetCodec })
   }
   if (!VALID_PRESETS.includes(preset)) {
-    return c.json(
-      { error: 'invalid_preset', allowed: VALID_PRESETS, got: preset },
-      400,
-    )
+    return rejectStaged({ error: 'invalid_preset', allowed: VALID_PRESETS, got: preset })
   }
   if (!VALID_AUDIO_MODES.includes(audioMode)) {
-    return c.json(
-      { error: 'invalid_audio_mode', allowed: VALID_AUDIO_MODES, got: audioMode },
-      400,
-    )
+    return rejectStaged({ error: 'invalid_audio_mode', allowed: VALID_AUDIO_MODES, got: audioMode })
   }
   const targetHeight = Number(targetHeightRaw)
   if (!Number.isFinite(targetHeight) || targetHeight < 0) {
-    return c.json({ error: 'invalid_target_height', got: targetHeightRaw }, 400)
+    return rejectStaged({ error: 'invalid_target_height', got: targetHeightRaw })
   }
   const cq = Number(cqRaw)
   if (!Number.isInteger(cq) || cq < 0 || cq > 51) {
-    return c.json({ error: 'invalid_cq', allowed: '0..51', got: cqRaw }, 400)
+    return rejectStaged({ error: 'invalid_cq', allowed: '0..51', got: cqRaw })
   }
   if (targetBitrate && !/^\d+[kKmM]?$/.test(targetBitrate)) {
-    return c.json({ error: 'invalid_target_bitrate', allowed: 'ex: 1500k, 2M, 8000000', got: targetBitrate }, 400)
+    return rejectStaged({ error: 'invalid_target_bitrate', allowed: 'ex: 1500k, 2M, 8000000', got: targetBitrate })
   }
 
   const params: JobParams = {
@@ -186,9 +259,10 @@ app.post('/jobs', async (c) => {
   }
 
   try {
-    const job = await createJob({ file, params })
+    const job = await createJob({ stagedPath, filename: originalFilename, params })
     return c.json(exportJobForApi(job), 201)
   } catch (err) {
+    await unlink(stagedPath).catch(() => {})
     return c.json(
       { error: 'job_creation_failed', detail: err instanceof Error ? err.message : String(err) },
       500,

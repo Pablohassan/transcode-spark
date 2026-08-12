@@ -38,9 +38,14 @@ services:
               capabilities: [gpu, video]
     # Limites pour eviter de saturer le Spark si runaway
     cpus: "8"
-    # 16g: a monter (24-32g) si on observe une saturation memoire / OOM sur batch large
-    # Sur 4 sessions cuvid+scale_cuda+nvenc, attendu ~8-12 GB sys. Marge OK.
-    mem_limit: 16g
+    # 2g (2026-08-12): possible depuis le parse multipart en STREAMING (app v0.3.0,
+    # busboy + backpressure explicite). Mesure: pic 442 MiB pendant un upload de
+    # 11.5 GB + transcode NVENC simultane (les allocations CUDA/NVENC ne sont pas
+    # comptees dans le cgroup sur GB10). Historique: 16g + c.req.formData() qui
+    # bufferisait tout l'upload en RAM -> oom-kill cgroup du bun sur les films
+    # 10-12 GB -> 502 ConnectionRefused (incident 2026-08-12, cf. journalctl -k).
+    # Si OOM ré-observe: verifier d'abord le RSS reel (docker stats) avant de monter.
+    mem_limit: 2g
     # Healthcheck propre
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]

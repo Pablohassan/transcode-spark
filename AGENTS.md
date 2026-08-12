@@ -604,13 +604,17 @@ If you need to inspect or modify the server behavior:
 ## 13. Versioning
 
 Service version is exposed at `GET /` and `GET /health` (`version` field).
-Current: `0.2.0` (jobs API). No version negotiation header — assume backward
-compatible additions, breaking changes will bump major.
+Current: `0.3.0` (jobs API + streaming multipart upload: l'upload est ecrit sur
+disque au fil de l'eau, memoire constante quelle que soit la taille du fichier —
+les gros films jusqu'a 12 GB passent sans risque d'OOM serveur). No version
+negotiation header — assume backward compatible additions, breaking changes
+will bump major.
 
 ---
 
-**Last verified**: 2026-08-10 — E2E test OK (HEVC 720x576 30 s → H.264 480p en
-11.8 s via NVENC, download + DELETE OK). `MAX_CONCURRENT_JOBS=3` (docker-compose).
-Caveat : co-residence GPU avec vLLM → vitesse observee ~3x realtime (vs 70-109x
-aux benchmarks 2026-05-24) et `CUDA_ERROR_OUT_OF_MEMORY` transitoire possible
-(cf. section 5, retry 30-60 s).
+**Last verified**: 2026-08-12 (v0.3.0) — E2E OK avec un fichier de **11.5 GB**
+(MPEG-2 1080p 1150 s → H.264 480p en 194 s, 5.95x realtime), plus 3 uploads de
+2 GB + 3 transcodes NVENC simultanes. Pic memoire serveur 671 MiB (upload
+streaming, plus de bufferisation RAM des fichiers). `MAX_CONCURRENT_JOBS=3`.
+Caveat : co-residence GPU avec vLLM → `CUDA_ERROR_OUT_OF_MEMORY` transitoire
+possible (cf. section 5, retry 30-60 s).
