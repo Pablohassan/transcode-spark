@@ -26,11 +26,13 @@ import {
   exportJobForApi,
   config,
   activeStagingPaths,
+  memoryStatus,
+  retryJob,
   type TargetCodec,
   type JobParams,
 } from './jobs.ts'
 
-const VERSION = '0.4.0'
+const VERSION = '0.5.0'
 // 24 GB (2026-08-12): possible depuis l'upload streaming (memoire constante).
 // Doit rester aligne avec nginx client_max_body_size et waker maxRequestBodySize.
 const MAX_UPLOAD_BYTES = 24 * 1024 * 1024 * 1024
@@ -65,6 +67,7 @@ app.get('/', (c) =>
       'GET    /jobs',
       'GET    /jobs/{id}',
       'GET    /jobs/{id}/output',
+      'POST   /jobs/{id}/retry',
       'DELETE /jobs/{id}',
     ],
     config: {
@@ -74,12 +77,16 @@ app.get('/', (c) =>
   }),
 )
 
-app.get('/health', (c) =>
+app.get('/health', async (c) =>
   c.json({
     status: 'ok',
     version: VERSION,
     runtime: 'bun',
     framework: 'hono',
+    // Memoire de la MACHINE (unifiee CPU/GPU sur GB10), pas celle du container:
+    // c'est elle qui decide si un transcode peut demarrer. canStartTranscode a
+    // false => les nouveaux jobs attendent en 'queued' au lieu d'echouer.
+    memory: await memoryStatus(),
   }),
 )
 
@@ -338,6 +345,25 @@ app.get('/jobs/:id/output', async (c) => {
   })
 })
 
+/**
+ * POST /jobs/{id}/retry — relance un job termine depuis le fichier deja uploade.
+ * Evite de re-televerser plusieurs GB apres un echec transitoire (CUDA OOM,
+ * redemarrage du service en pleine operation).
+ */
+app.post('/jobs/:id/retry', (c) => {
+  const id = c.req.param('id')
+  const { ok, reason } = retryJob(id)
+  if (ok) return c.json(exportJobForApi(getJob(id)!))
+  if (reason === 'not_found') return c.json({ error: 'not_found', job_id: id }, 404)
+  if (reason === 'source_missing') {
+    return c.json(
+      { error: 'source_missing', detail: 'fichier source absent, re-upload necessaire', job_id: id },
+      409,
+    )
+  }
+  return c.json({ error: 'already_active', detail: 'job deja en queue ou en cours', job_id: id }, 409)
+})
+
 app.delete('/jobs/:id', async (c) => {
   const id = c.req.param('id')
   const ok = await deleteJob(id)
@@ -350,7 +376,9 @@ app.delete('/jobs/:id', async (c) => {
 // -----------------------------------------------------------------------------
 
 export default {
-  port: 8001,
+  // 8001 en prod (le container publie ce port); surchargeable pour lancer une
+  // instance de test a cote sans entrer en conflit avec le service en place.
+  port: Number(process.env.PORT ?? '8001'),
   fetch: app.fetch,
   // Disable Bun idle timeout for long uploads/downloads
   idleTimeout: 0,

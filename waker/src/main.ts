@@ -581,8 +581,10 @@ app.all('*', async (c) => {
   }
   // Seul l'upload reste un long transfert proxifie (sens sur: client lent ->
   // container rapide). Les downloads ne passent plus par ici (serveLocalOutput).
+  // Seul POST /jobs porte un corps de plusieurs GB. POST /jobs/:id/retry est une
+  // requete vide et ne doit pas compter comme transfert long.
   const path = c.req.path
-  const isLongOp = path.startsWith('/jobs') && c.req.method === 'POST'
+  const isLongOp = path === '/jobs' && c.req.method === 'POST'
   if (isLongOp) activeJobs++
   try {
     return await proxyTo(BACKEND_URL, c)

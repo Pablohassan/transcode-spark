@@ -55,6 +55,7 @@ pour monitoring externe type Prometheus blackbox).
 | GET | `/jobs` | yes | none | List all jobs (sorted recent first) |
 | GET | `/jobs/{id}` | yes | none | Get job state + progress |
 | GET | `/jobs/{id}/output` | yes | none | Stream download transcoded file |
+| POST | `/jobs/{id}/retry` | yes | none | Re-queue a finished job from the already-uploaded source |
 | DELETE | `/jobs/{id}` | yes | none | Kill job + delete files |
 
 ## 3. TypeScript Types (copy-paste ready)
@@ -203,6 +204,49 @@ queued → running → done
 **Error recovery**: if `status === 'failed'`, inspect `job.error` (string). Typical
 errors: `ffmpeg exit code 234\n[lrc @ ...] Format lrc detected only with low score...`
 → usually means invalid/corrupt input.
+
+### `queued` can last — it is not a stall
+
+The GB10 has **unified memory**: ffmpeg's CUDA context, the vLLM models and
+everything else draw from the same pool. Below a memory threshold, `cuCtxCreate`
+fails and a transcode cannot start at all.
+
+Rather than burning your upload, the service **holds the job in `queued`** and
+retries on its own. Two fields tell you what is happening:
+
+```jsonc
+// GET /jobs/{id}
+{ "status": "queued",
+  "queueReason": "en attente de memoire: 14.6 GiB disponibles, 16 GiB requis" }
+// or, after a CUDA failure mid-flight:
+{ "status": "queued", "cudaRetries": 2,
+  "queueReason": "CUDA OOM, relance 2/10 dans 60s" }
+```
+
+**Client guidance**: do NOT treat a long `queued` as an error, and do NOT re-upload.
+Poll and surface `queueReason` to your user. A held job starts by itself as soon as
+memory frees up; after 20 minutes of waiting it is attempted anyway. Progress stays
+at `0%` the whole time — that is expected, the job has not started.
+
+To know *before* uploading several GB whether a transcode can start:
+
+```bash
+curl -s -u "$TRANSCODE_API_AUTH" https://transcode.agi-so.fr/health
+# {"memory":{"availableGiB":21.3,"requiredGiB":16,"canStartTranscode":true}}
+```
+
+### Retrying without re-uploading
+
+If a job ends in `failed`, its **source file is still on the server**. Re-uploading
+12 GB is never necessary:
+
+```bash
+curl -sS -u "$TRANSCODE_API_AUTH" -X POST \
+  https://transcode.agi-so.fr/jobs/$JOB_ID/retry
+```
+
+Returns the job back in `queued`, `409 source_missing` if the source is gone
+(deleted or expired), or `409 already_active` if it is already running.
 
 **Transient GPU failure** (observed 2026-08-10): `ffmpeg exit code 187` with
 `cuCtxCreate ... CUDA_ERROR_OUT_OF_MEMORY` in `job.error` → the GPU's unified
@@ -622,8 +666,13 @@ If you need to inspect or modify the server behavior:
 ## 13. Versioning
 
 Service version is exposed at `GET /` and `GET /health` (`version` field).
-Current: `0.4.0`. No version negotiation header — assume backward compatible
+Current: `0.5.0`. No version negotiation header — assume backward compatible
 additions, breaking changes will bump major.
+
+- `0.5.0` (2026-08-13) — un manque de memoire ne detruit plus un upload: le job
+  attend en `queued` (`queueReason`) au lieu d'echouer, se relance seul apres un
+  CUDA OOM, et `POST /jobs/{id}/retry` repart du fichier deja televerse.
+  `GET /health` expose l'etat memoire de la machine.
 
 - `0.4.0` (2026-08-12) — transferts fiables de bout en bout sur les gros fichiers:
   download servi en zero-copy (plus de troncature silencieuse sous un `200`),

@@ -69,6 +69,14 @@ export interface Job {
   output?: JobOutput
   progress: JobProgress
   error?: string
+  /** Pourquoi un job 'queued' n'a pas encore demarre (memoire, relance CUDA). */
+  queueReason?: string
+  /** Relances deja consommees apres un CUDA OOM. */
+  cudaRetries?: number
+  /** Backoff: instant avant lequel ce job ne doit pas etre relance. */
+  nextAttemptAt?: number
+  /** Depuis quand ce job patiente faute de memoire (cf. MAX_QUEUE_HOLD_MIN). */
+  queuedSince?: number
   proc?: Subprocess
 }
 
@@ -88,6 +96,49 @@ const JOB_TTL_MINUTES = Number(process.env.JOB_TTL_MINUTES ?? '720')
  * donc ce seuil ne peut viser qu'un transfert totalement stale.
  */
 const ORPHAN_MIN_AGE_MINUTES = Number(process.env.ORPHAN_MIN_AGE_MINUTES ?? '120')
+
+/**
+ * Memoire libre exigee avant de lancer un ffmpeg.
+ *
+ * Le GB10 a une memoire UNIFIEE: ffmpeg et les vLLM puisent dans le meme pot de
+ * 121 GiB, dont ~98 GiB sont deja pris par les LLM (84 GiB cote GPU + ~14 GiB de
+ * RSS). Sous un certain seuil, `cuCtxCreate` ne peut plus creer de contexte CUDA
+ * et ffmpeg meurt en exit 187 APRES que le client a televerse son fichier.
+ *
+ * Mesures du 2026-08-13 (Prometheus, dgx-spark-31):
+ *   echecs a 11,1 / 11,4 / 11,5 / 11,6 GiB ... et encore a 14,8 GiB
+ *   succes  a 16,6 GiB
+ * Le seuil reel est donc entre 14,8 et 16,6: on prend 16. Une valeur plus basse
+ * (13 essaye un temps) laisse partir des transcodes qui echouent quand meme.
+ * Le blocage n'est jamais definitif: cf. MAX_QUEUE_HOLD_MIN.
+ */
+const MEM_MIN_AVAILABLE_GIB = Number(process.env.MEM_MIN_AVAILABLE_GIB ?? '16')
+/**
+ * Au-dela de cette attente, on lance le transcode meme sous le seuil.
+ * Sans ce garde-fou inverse, une machine durablement basse (12 GiB pendant 7 h le
+ * 2026-08-13) ne transcoderait plus jamais rien: mieux vaut tenter et echouer en
+ * une seconde que de refuser indefiniment.
+ */
+const MAX_QUEUE_HOLD_MIN = Number(process.env.MAX_QUEUE_HOLD_MIN ?? '20')
+/** Nombre de relances d'un job tue par un CUDA OOM avant abandon definitif. */
+const MAX_CUDA_RETRIES = Number(process.env.MAX_CUDA_RETRIES ?? '10')
+
+/**
+ * Memoire disponible de la MACHINE, en GiB. Le container partage le /proc de
+ * l'host (verifie: valeurs identiques a 64 kB pres), donc c'est bien la memoire
+ * reelle que l'on lit, pas celle du cgroup.
+ * En cas de lecture impossible, renvoie Infinity: le garde-fou s'efface plutot
+ * que de bloquer tous les transcodes.
+ */
+async function memAvailableGiB(): Promise<number> {
+  try {
+    const text = await Bun.file('/proc/meminfo').text()
+    const m = text.match(/^MemAvailable:\s+(\d+) kB/m)
+    return m ? Number(m[1]) / 1048576 : Infinity
+  } catch {
+    return Infinity
+  }
+}
 
 const incomingDir = `${DATA_DIR}/incoming`
 const outputDir = `${DATA_DIR}/output`
@@ -461,9 +512,39 @@ async function startFfmpeg(job: Job): Promise<void> {
         job.error = 'output file missing after ffmpeg exit 0'
       }
     } else {
-      job.status = 'failed'
-      job.error = `ffmpeg exit code ${exitCode}\n${stderrChunks.join('').slice(-2000)}`
-      console.error(`[job ${job.id}] failed:`, job.error.slice(0, 500))
+      const stderr = stderrChunks.join('')
+      // CUDA OOM: la memoire unifiee etait saturee au moment de cuCtxCreate, le
+      // job lui-meme n'a rien d'invalide. Il echoue en < 1 s, sans toucher au
+      // fichier source -> on le remet en queue, ou il attendra que la memoire
+      // revienne (cf. processQueueAsync). Sans ca, un CUDA OOM transitoire perd
+      // definitivement un upload de plusieurs GB.
+      const isCudaOom = /CUDA_ERROR_OUT_OF_MEMORY|out of memory/i.test(stderr)
+      const retries = job.cudaRetries ?? 0
+      if (isCudaOom && retries < MAX_CUDA_RETRIES && existsSync(job.inputPath)) {
+        job.cudaRetries = retries + 1
+        job.status = 'queued'
+        job.progress = { percent: 0, outTimeSeconds: 0, fps: 0, speed: '0x', frame: 0 }
+        // Backoff croissant, plafonne a 5 min: un CUDA OOM echoue en moins d'une
+        // seconde, donc sans attente les 10 relances seraient brulees en 10 s
+        // alors que la memoire met des heures a revenir.
+        const backoffMs = Math.min(30_000 * job.cudaRetries, 300_000)
+        job.nextAttemptAt = Date.now() + backoffMs
+        job.queueReason =
+          `CUDA OOM, relance ${job.cudaRetries}/${MAX_CUDA_RETRIES} dans ${Math.round(backoffMs / 1000)}s`
+        job.startedAt = undefined
+        job.finishedAt = undefined
+        job.output = undefined
+        console.warn(`[job ${job.id}] CUDA OOM -> remis en queue (${job.cudaRetries}/${MAX_CUDA_RETRIES})`)
+      } else {
+        job.status = 'failed'
+        job.error = `ffmpeg exit code ${exitCode}\n${stderr.slice(-2000)}`
+        if (isCudaOom) {
+          job.error =
+            `abandon apres ${retries} relances sur CUDA OOM (memoire unifiee saturee ` +
+            `par les autres charges GPU)\n${job.error}`
+        }
+        console.error(`[job ${job.id}] failed:`, job.error.slice(0, 500))
+      }
     }
 
     // Cleanup progress file
@@ -475,19 +556,73 @@ async function startFfmpeg(job: Job): Promise<void> {
   })()
 }
 
+/** Evite de repeter la meme ligne de log a chaque tick tant que rien ne change. */
+let lastHoldLogged = false
+
 /**
- * Cherche un job queued et le demarre si capacite dispo.
+ * Cherche un job queued et le demarre si capacite dispo ET memoire suffisante.
+ *
+ * Le controle memoire est ici plutot que dans startFfmpeg pour que le job reste
+ * simplement 'queued': un transcode qui ne peut pas demarrer maintenant n'est pas
+ * un echec, c'est une attente. Le fichier source est deja sur le disque, il ne
+ * coute rien de patienter — alors que marquer 'failed' oblige le client a
+ * re-televerser plusieurs GB (12 GB perdus le 2026-08-13).
  */
 function processQueue(): void {
+  void processQueueAsync().catch((err) => console.error('[queue] error:', err))
+}
+
+async function processQueueAsync(): Promise<void> {
   if (countRunning() >= MAX_CONCURRENT_JOBS) return
-  for (const job of jobs.values()) {
-    if (job.status === 'queued') {
-      startFfmpeg(job).catch((err) => {
-        job.status = 'failed'
-        job.error = `failed to start ffmpeg: ${err}`
-      })
-      if (countRunning() >= MAX_CONCURRENT_JOBS) break
+  const now = Date.now()
+  const queued = [...jobs.values()].filter(
+    (j) => j.status === 'queued' && (j.nextAttemptAt ?? 0) <= now,
+  )
+  if (queued.length === 0) {
+    lastHoldLogged = false
+    return
+  }
+
+  const availGiB = await memAvailableGiB()
+  if (availGiB < MEM_MIN_AVAILABLE_GIB) {
+    // Un job qui patiente depuis trop longtemps passe outre le seuil: on prefere
+    // un essai qui echoue en 1 s a une attente sans fin.
+    const holdMs = MAX_QUEUE_HOLD_MIN * 60_000
+    const forced = queued.filter((j) => now - (j.queuedSince ?? now) >= holdMs)
+    if (forced.length === 0) {
+      const reason =
+        `en attente de memoire: ${availGiB.toFixed(1)} GiB disponibles, ` +
+        `${MEM_MIN_AVAILABLE_GIB} GiB requis`
+      for (const job of queued) {
+        job.queuedSince ??= now
+        job.queueReason = reason
+      }
+      if (!lastHoldLogged) {
+        console.log(`[queue] ${queued.length} job(s) en attente — ${reason}`)
+        lastHoldLogged = true
+      }
+      return
     }
+    console.warn(
+      `[queue] ${forced.length} job(s) en attente depuis > ${MAX_QUEUE_HOLD_MIN} min ` +
+        `(${availGiB.toFixed(1)} GiB dispo) — tentative malgre le seuil`,
+    )
+    queued.length = 0
+    queued.push(...forced)
+  }
+  if (lastHoldLogged) {
+    console.log(`[queue] memoire revenue (${availGiB.toFixed(1)} GiB) — reprise des jobs`)
+    lastHoldLogged = false
+  }
+
+  for (const job of queued) {
+    job.queueReason = undefined
+    job.queuedSince = undefined
+    startFfmpeg(job).catch((err) => {
+      job.status = 'failed'
+      job.error = `failed to start ffmpeg: ${err}`
+    })
+    if (countRunning() >= MAX_CONCURRENT_JOBS) break
   }
 }
 
@@ -540,6 +675,38 @@ export async function createJob(opts: {
 }
 
 /**
+ * Remet un job termine (failed ou done) dans la queue, sans re-televersement.
+ *
+ * Le fichier source reste sur le disque tant que le job existe: un transcode tue
+ * par un CUDA OOM, ou par un redemarrage du container en pleine operation, n'a
+ * aucune raison de couter au client un nouvel upload de plusieurs GB. Le
+ * 2026-08-13, 34 GB deja transferes etaient irrecuperables faute de ce bouton.
+ */
+export function retryJob(id: string): { ok: boolean; reason?: string } {
+  const job = jobs.get(id)
+  if (!job) return { ok: false, reason: 'not_found' }
+  if (job.status === 'running' || job.status === 'queued') {
+    return { ok: false, reason: 'already_active' }
+  }
+  if (!existsSync(job.inputPath)) return { ok: false, reason: 'source_missing' }
+
+  job.status = 'queued'
+  job.error = undefined
+  job.cudaRetries = 0
+  job.nextAttemptAt = undefined
+  job.queuedSince = undefined
+  job.queueReason = 'relance demandee'
+  job.progress = { percent: 0, outTimeSeconds: 0, fps: 0, speed: '0x', frame: 0 }
+  job.output = undefined
+  job.startedAt = undefined
+  job.finishedAt = undefined
+  console.log(`[job ${id}] relance manuelle depuis ${job.inputPath}`)
+  schedulePersist()
+  processQueue()
+  return { ok: true }
+}
+
+/**
  * Cleanup d'un job: kill ffmpeg si running, delete input + output, retire de la Map.
  */
 export async function deleteJob(id: string): Promise<boolean> {
@@ -581,6 +748,11 @@ setInterval(async () => {
   schedulePersist()
 }, 5 * 60 * 1000)
 
+// Relance periodique de la queue: un job mis en attente faute de memoire doit
+// repartir de lui-meme quand elle revient, sans attendre un evenement exterieur
+// (la memoire se libere seule, cf. incident du 2026-08-13 debloque a 13:28).
+setInterval(() => processQueue(), 60_000)
+
 // Sequence de demarrage: restaurer AVANT de nettoyer. Dans l'autre sens, le
 // nettoyage prendrait les fichiers des jobs restaures pour des orphelins.
 void (async () => {
@@ -598,4 +770,20 @@ export const config = {
   DATA_DIR,
   MAX_CONCURRENT_JOBS,
   JOB_TTL_MINUTES,
+  MEM_MIN_AVAILABLE_GIB,
+  MAX_CUDA_RETRIES,
+}
+
+/** Etat memoire de la machine, pour /health et le diagnostic client. */
+export async function memoryStatus(): Promise<{
+  availableGiB: number
+  requiredGiB: number
+  canStartTranscode: boolean
+}> {
+  const availableGiB = await memAvailableGiB()
+  return {
+    availableGiB: Math.round(availableGiB * 10) / 10,
+    requiredGiB: MEM_MIN_AVAILABLE_GIB,
+    canStartTranscode: availableGiB >= MEM_MIN_AVAILABLE_GIB,
+  }
 }
