@@ -19,6 +19,38 @@ Internet --HTTPS--> Freebox --DNAT 443--> VIP .200 -> Pi nginx .60
                                               MAX_CONCURRENT_JOBS=3
 ```
 
+### Deuxieme voie d'acces : pipe SSH direct (depuis 2026-08-21)
+
+En plus de l'API HTTPS, le Spark expose NVENC via un pipe SSH: stdin -> NVENC -> stdout,
+sans jamais toucher le disque.
+
+```bash
+cat film.mkv | ssh spark 'ffmpeg -hwaccel cuda -hwaccel_output_format cuda -i pipe:0 \
+    -map 0:v:0 -c:v h264_nvenc -preset p5 -cq 23 -f matroska pipe:1' > video_h264.mkv
+```
+
+Ce que ce chemin supprime par rapport a l'API HTTPS : le staging disque
+(`incoming/` + `output/`), le parse multipart en memoire, la limite de 24 GB, la
+terminaison TLS sur le Pi, et la gestion manuelle de la back-pressure — le kernel s'en
+charge de bout en bout.
+
+Le Pi n'est volontairement **pas** sur ce chemin. Son Cortex-A72 n'a aucune extension
+crypto (`Features` = `fp asimd evtstrm crc32 cpuid`), d'ou les ~460 Mbps TLS par coeur
+mesures ; le Spark a l'AES materiel (`aes pmull sha2 sha3 sha512 sveaes`) sur 20 coeurs.
+Le lien direct evite donc un chiffrement logiciel au milieu du flux.
+
+Les deux voies coexistent : l'API pour l'usage multi-utilisateurs avec file d'attente et
+suivi de progression, le pipe SSH pour le debit et la composabilite. L'acces SSH est
+nominatif, par cle uniquement, sur un compte non privilegie sans port-forward ni agent
+forwarding, avec des plafonds cgroup. Les parametres de connexion sont transmis
+directement aux utilisateurs concernes ; la configuration detaillee n'est pas publiee.
+
+**Limite connue** : la creation d'un contexte CUDA peut echouer en
+`CUDA_ERROR_OUT_OF_MEMORY` quand la memoire libre de l'hote passe sous ~3 GB (les vLLM
+co-resident occupent ~84 GiB sur 121). L'echec est instantane et transitoire — un retry
+suffit. Cote API HTTPS, le garde-fou `MEM_MIN_AVAILABLE_GIB` couvre ce cas ; cote pipe
+SSH, prevoir un retry dans le script client.
+
 ## Composants
 
 | Dossier | Role | Tourne ou |

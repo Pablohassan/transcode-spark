@@ -40,3 +40,8 @@ test-output/
 *.tar
 *.tar.gz
 app/tsconfig.tsbuildinfo
+
+# Docs operationnelles internes: carte des privileges, IP, comptes.
+# Le depot est PUBLIC -> ces documents restent locaux (cf. ~/docs/cluster/ sur rpi1).
+docs/superpowers/
+examples/README-damso-ssh.md
