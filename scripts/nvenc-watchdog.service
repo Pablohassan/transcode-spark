@@ -1,0 +1,32 @@
+# Veilleur des allocations GPU du Spark A — voir scripts/nvenc-watchdog.sh
+# Installation:
+#   sudo install -m0755 nvenc-watchdog.sh /usr/local/sbin/nvenc-watchdog.sh
+#   sudo install -m0644 nvenc-watchdog.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now nvenc-watchdog
+# Journal:  journalctl -t nvenc-watchdog -f
+# Trace:    /var/log/nvenc-watchdog.tsv   (horodatage, pid, nom, MiB)
+
+[Unit]
+Description=Veilleur des allocations GPU (tue un ffmpeg qui s emballe)
+# Le GPU doit repondre avant de sonder; sans cette dependance le veilleur
+# passe ses premieres minutes a journaliser des releves vides apres un boot.
+After=nvidia-persistenced.service docker.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/nvenc-watchdog.sh
+Restart=always
+RestartSec=10
+
+# Il doit survivre a la penurie qu'il surveille: sans cela, le veilleur est
+# precisement ce que le noyau sacrifie au pire moment.
+OOMScoreAdjust=-900
+Nice=-5
+
+# Il tue des processus d'autres utilisateurs (damso, uid 1001) et lit
+# /proc/<pid>/exe: il tourne donc en root, sans durcissement qui l'en empeche.
+# Pas de PrivateTmp ni de ProtectProc: /proc doit rester integralement lisible.
+
+[Install]
+WantedBy=multi-user.target
