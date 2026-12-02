@@ -2,8 +2,14 @@
 # =============================================================================
 # Tests d'acceptation du garde-fou NVENC (scripts/nvenc-guard.sh).
 #
-# A executer SUR le Spark A. Le garde-fou s'intercale devant /usr/bin/ffmpeg
-# pour attendre que le GPU puisse accepter un contexte CUDA avant de demarrer.
+# A executer SUR le Spark A, par l'operateur, apres toute installation ou
+# modification du garde-fou. Le garde-fou s'intercale devant /usr/bin/ffmpeg et
+# plafonne le nombre d'encodages NVENC simultanes par des emplacements flock
+# (version du 2026-09-22 ; la precedente sondait le GPU puis lancait quand meme).
+#
+# Les tests tournent dans un dossier d'emplacements TEMPORAIRE
+# (NVENC_GUARD_SLOT_DIR) : ils ne prennent jamais les emplacements de production
+# de /run/lock/nvenc, et ne bloquent donc pas un encodage de Damso en cours.
 #
 # Ces tests existent pour prouver les trois invariants dont depend la
 # CORRECTION du transfert, pas seulement le confort:
@@ -20,7 +26,27 @@ GUARD="${GUARD:-/usr/local/bin/ffmpeg}"
 REAL="${REAL:-/usr/bin/ffmpeg}"
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+DETENTEURS=()
+trap 'kill "${DETENTEURS[@]}" 2>/dev/null; rm -rf "$TMP"' EXIT
+
+# Emplacements isoles, 2 comme en production (SLOTS du garde-fou).
+export NVENC_GUARD_SLOT_DIR="$TMP/slots"
+export NVENC_GUARD_SLOTS=2
+mkdir -p "$NVENC_GUARD_SLOT_DIR"
+touch "$NVENC_GUARD_SLOT_DIR/slot.1" "$NVENC_GUARD_SLOT_DIR/slot.2"
+
+# Occupe un emplacement depuis un autre processus, comme le ferait un encodage
+# en cours. Renvoie le pid du detenteur dans la variable DETENTEUR.
+#
+# -o (--close) INDISPENSABLE : sans lui, flock legue le descripteur verrouille a
+# son enfant `sleep`, et tuer le pid de flock laisse le sleep orphelin tenir le
+# verrou (vu le 2026-12-02 : T6 jamais libere, puis T5 bloque 30 s derriere).
+occuper() {
+  flock -o "$NVENC_GUARD_SLOT_DIR/slot.$1" sleep 60 &
+  DETENTEUR=$!
+  DETENTEURS+=("$DETENTEUR")
+  sleep 0.3
+}
 
 pass=0
 fail=0
@@ -93,22 +119,49 @@ else
 fi
 
 # --- T4 -----------------------------------------------------------------
-# On force la sonde a echouer avec une taille sous le minimum NVENC
-# ("Frame Dimension less than the minimum supported value"). C'est un vrai
-# echec de sonde, obtenu par un vrai reglage: aucun code de test en production.
-# Le garde-fou doit alors attendre, puis lancer QUAND MEME au bout du delai,
-# et la sortie doit rester intacte malgre les sondes repetees.
-echo "T4  sonde en echec : attente bornee, puis execution, stdin intact"
+# Comportement du 2026-09-22 : tous les emplacements pris -> attente bornee,
+# puis REFUS (exit 75) SANS avoir lu un octet de stdin ni ecrit sur stdout.
+# C'est ce qui permet au client de relancer sans perte. On le prouve en
+# faisant suivre le garde-fou d'un `cat` sur le MEME stdin : il doit recuperer
+# le fichier entier. (L'ancien T4 testait « sonde en echec puis lancement
+# quand meme », comportement retire parce qu'il menait a la saturation.)
+echo "T4  emplacements tous pris : attente bornee, refus 75, stdin intact, stdout vide"
+occuper 1; d1=$DETENTEUR
+occuper 2; d2=$DETENTEUR
 t0=$SECONDS
-NVENC_GUARD_PROBE_SIZE=64x64 NVENC_GUARD_TIMEOUT=3 NVENC_GUARD_INTERVAL=1 \
-  "$GUARD" "${NVENC_ARGS[@]}" <"$TMP/in.mkv" >"$TMP/waited.h264" 2>/dev/null
+{
+  NVENC_GUARD_TIMEOUT=3 NVENC_GUARD_INTERVAL=1 \
+    "$GUARD" "${NVENC_ARGS[@]}" >"$TMP/refuse.h264" 2>/dev/null
+  echo $? >"$TMP/rc4"
+  cat >"$TMP/reste.mkv"
+} <"$TMP/in.mkv"
+rc=$(cat "$TMP/rc4")
+elapsed=$((SECONDS - t0))
+if [[ $rc -eq 75 ]] && ((elapsed >= 3)) && [[ ! -s "$TMP/refuse.h264" ]] &&
+  cmp -s "$TMP/in.mkv" "$TMP/reste.mkv"; then
+  ok "refus 75 apres ${elapsed}s, 0 octet ecrit, stdin rendu intact au client"
+else
+  ko "le refus ne respecte pas les invariants" \
+    "rc=$rc elapsed=${elapsed}s stdout=$(stat -c%s "$TMP/refuse.h264")o reste=$(stat -c%s "$TMP/reste.mkv")o/$(stat -c%s "$TMP/in.mkv")o"
+fi
+
+# --- T6 -----------------------------------------------------------------
+# Un emplacement se libere a la MORT de son detenteur (c'est le noyau qui
+# relache le verrou) : un garde-fou en attente doit alors partir et produire
+# la sortie exacte. Prouve qu'aucun emplacement ne peut fuiter.
+echo "T6  un detenteur meurt : le garde-fou en attente obtient l'emplacement"
+t0=$SECONDS
+( sleep 2; kill "$d1" 2>/dev/null ) &
+NVENC_GUARD_TIMEOUT=20 NVENC_GUARD_INTERVAL=1 \
+  "$GUARD" "${NVENC_ARGS[@]}" <"$TMP/in.mkv" >"$TMP/libere.h264" 2>/dev/null
 rc=$?
 elapsed=$((SECONDS - t0))
-if [[ $rc -eq 0 ]] && cmp -s "$TMP/ref.h264" "$TMP/waited.h264" && ((elapsed >= 3)); then
-  ok "a attendu ${elapsed}s puis a produit une sortie identique"
+kill "$d2" 2>/dev/null
+if [[ $rc -eq 0 ]] && ((elapsed >= 2)) && cmp -s "$TMP/ref.h264" "$TMP/libere.h264"; then
+  ok "parti apres ${elapsed}s, sortie identique au binaire reel"
 else
-  ko "l'attente ou le repli ne fonctionne pas" \
-    "rc=$rc elapsed=${elapsed}s taille=$(stat -c%s "$TMP/waited.h264" 2>/dev/null || echo 0)o"
+  ko "l'emplacement libere n'a pas ete repris" \
+    "rc=$rc elapsed=${elapsed}s taille=$(stat -c%s "$TMP/libere.h264" 2>/dev/null || echo 0)o"
 fi
 
 # --- T5 -----------------------------------------------------------------
