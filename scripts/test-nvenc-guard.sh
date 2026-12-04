@@ -29,11 +29,12 @@ TMP=$(mktemp -d)
 DETENTEURS=()
 trap 'kill "${DETENTEURS[@]}" 2>/dev/null; rm -rf "$TMP"' EXIT
 
-# Emplacements isoles, 2 comme en production (SLOTS du garde-fou).
+# Emplacements isoles, 1 comme en production depuis le 04/12/2026 (plafond NVENC
+# global : la voie API passe derriere le meme verrou que la voie SSH).
 export NVENC_GUARD_SLOT_DIR="$TMP/slots"
-export NVENC_GUARD_SLOTS=2
+export NVENC_GUARD_SLOTS=1
 mkdir -p "$NVENC_GUARD_SLOT_DIR"
-touch "$NVENC_GUARD_SLOT_DIR/slot.1" "$NVENC_GUARD_SLOT_DIR/slot.2"
+touch "$NVENC_GUARD_SLOT_DIR/slot.1"
 
 # Occupe un emplacement depuis un autre processus, comme le ferait un encodage
 # en cours. Renvoie le pid du detenteur dans la variable DETENTEUR.
@@ -127,7 +128,6 @@ fi
 # quand meme », comportement retire parce qu'il menait a la saturation.)
 echo "T4  emplacements tous pris : attente bornee, refus 75, stdin intact, stdout vide"
 occuper 1; d1=$DETENTEUR
-occuper 2; d2=$DETENTEUR
 t0=$SECONDS
 {
   NVENC_GUARD_TIMEOUT=3 NVENC_GUARD_INTERVAL=1 \
@@ -156,12 +156,34 @@ NVENC_GUARD_TIMEOUT=20 NVENC_GUARD_INTERVAL=1 \
   "$GUARD" "${NVENC_ARGS[@]}" <"$TMP/in.mkv" >"$TMP/libere.h264" 2>/dev/null
 rc=$?
 elapsed=$((SECONDS - t0))
-kill "$d2" 2>/dev/null
 if [[ $rc -eq 0 ]] && ((elapsed >= 2)) && cmp -s "$TMP/ref.h264" "$TMP/libere.h264"; then
   ok "parti apres ${elapsed}s, sortie identique au binaire reel"
 else
   ko "l'emplacement libere n'a pas ete repris" \
     "rc=$rc elapsed=${elapsed}s taille=$(stat -c%s "$TMP/libere.h264" 2>/dev/null || echo 0)o"
+fi
+
+# --- T7 -----------------------------------------------------------------
+# TIMEOUT=0 est le reglage du conteneur de l'API (04/12/2026) : GPU pris ->
+# refus 75 IMMEDIAT, pour que le job revienne dans la file de l'application au
+# lieu de rester « running » a 0 % pendant l'attente. Memes invariants que T4.
+echo "T7  TIMEOUT=0, emplacement pris : refus 75 immediat, stdin intact, stdout vide"
+occuper 1; d7=$DETENTEUR
+t0=$SECONDS
+{
+  NVENC_GUARD_TIMEOUT=0 "$GUARD" "${NVENC_ARGS[@]}" >"$TMP/refuse7.h264" 2>/dev/null
+  echo $? >"$TMP/rc7"
+  cat >"$TMP/reste7.mkv"
+} <"$TMP/in.mkv"
+rc=$(cat "$TMP/rc7")
+elapsed=$((SECONDS - t0))
+kill "$d7" 2>/dev/null
+if [[ $rc -eq 75 ]] && ((elapsed < 2)) && [[ ! -s "$TMP/refuse7.h264" ]] &&
+  cmp -s "$TMP/in.mkv" "$TMP/reste7.mkv"; then
+  ok "refus 75 en ${elapsed}s, 0 octet ecrit, stdin rendu intact"
+else
+  ko "le refus immediat ne respecte pas les invariants" \
+    "rc=$rc elapsed=${elapsed}s stdout=$(stat -c%s "$TMP/refuse7.h264")o"
 fi
 
 # --- T5 -----------------------------------------------------------------

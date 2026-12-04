@@ -54,7 +54,13 @@ SLOT_DIR="${NVENC_GUARD_SLOT_DIR:-/run/lock/nvenc}"
 # infra-homelab/ansible/spark-a-transcode.yml). Les fichiers-slots sont crees
 # en 0666 par /etc/tmpfiles.d/nvenc-guard.conf (meme playbook) : ce nombre et
 # celui des fichiers doivent rester egaux.
-SLOTS="${NVENC_GUARD_SLOTS:-2}"
+# 1 (2026-12-04, decision de l'utilisateur : « un vrai plafond a un encodage ») :
+# plafond NVENC GLOBAL, toutes voies confondues. Le conteneur de l'API lance
+# desormais son ffmpeg a travers CE garde (meme /run/lock/nvenc monte depuis
+# l'hote, NVENC_GUARD_TIMEOUT=0 de son cote) : un seul verrou noyau pour l'API et
+# le pipe SSH. Motif : la machine qui transcode porte aussi des services critiques,
+# un gel n'y est pas acceptable. Une seule ligne slot.1 dans /etc/tmpfiles.d/nvenc-guard.conf.
+SLOTS="${NVENC_GUARD_SLOTS:-1}"
 TIMEOUT="${NVENC_GUARD_TIMEOUT:-1800}"
 INTERVAL="${NVENC_GUARD_INTERVAL:-5}"
 PROBE_SIZE="${NVENC_GUARD_PROBE_SIZE:-256x256}"
