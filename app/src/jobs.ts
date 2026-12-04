@@ -15,6 +15,7 @@ import { spawn, type Subprocess } from 'bun'
 import { randomUUID } from 'node:crypto'
 import { mkdir, unlink, stat, rename, readdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import { decideExit } from './exitPolicy'
 
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
 
@@ -122,6 +123,13 @@ const MEM_MIN_AVAILABLE_GIB = Number(process.env.MEM_MIN_AVAILABLE_GIB ?? '16')
 const MAX_QUEUE_HOLD_MIN = Number(process.env.MAX_QUEUE_HOLD_MIN ?? '20')
 /** Nombre de relances d'un job tue par un CUDA OOM avant abandon definitif. */
 const MAX_CUDA_RETRIES = Number(process.env.MAX_CUDA_RETRIES ?? '10')
+/**
+ * Binaire lance pour un transcode. Sur la Spark : le garde nvenc-guard de l'hote
+ * (monte en lecture seule, cf. docker-compose.yml), qui prend l'unique verrou
+ * NVENC partage avec le pipe SSH puis exec le vrai ffmpeg (NVENC_GUARD_REAL).
+ * Par defaut 'ffmpeg' du PATH, comme avant le 2026-12-04.
+ */
+const FFMPEG_BIN = process.env.FFMPEG_BIN ?? 'ffmpeg'
 
 /**
  * Memoire disponible de la MACHINE, en GiB. Le container partage le /proc de
@@ -447,9 +455,9 @@ async function startFfmpeg(job: Job): Promise<void> {
   schedulePersist()
 
   const args = buildFfmpegArgs(job, outPath, progressPath)
-  console.log(`[job ${job.id}] spawn: ffmpeg ${args.join(' ')}`)
+  console.log(`[job ${job.id}] spawn: ${FFMPEG_BIN} ${args.join(' ')}`)
 
-  const proc = spawn(['ffmpeg', ...args], {
+  const proc = spawn([FFMPEG_BIN, ...args], {
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -512,37 +520,29 @@ async function startFfmpeg(job: Job): Promise<void> {
         job.error = 'output file missing after ffmpeg exit 0'
       }
     } else {
-      const stderr = stderrChunks.join('')
-      // CUDA OOM: la memoire unifiee etait saturee au moment de cuCtxCreate, le
-      // job lui-meme n'a rien d'invalide. Il echoue en < 1 s, sans toucher au
-      // fichier source -> on le remet en queue, ou il attendra que la memoire
-      // revienne (cf. processQueueAsync). Sans ca, un CUDA OOM transitoire perd
-      // definitivement un upload de plusieurs GB.
-      const isCudaOom = /CUDA_ERROR_OUT_OF_MEMORY|out of memory/i.test(stderr)
-      const retries = job.cudaRetries ?? 0
-      if (isCudaOom && retries < MAX_CUDA_RETRIES && existsSync(job.inputPath)) {
-        job.cudaRetries = retries + 1
+      // Retour en file (GPU pris par le garde, ou CUDA OOM transitoire) ou echec :
+      // cf. exitPolicy.ts. Un job remis en file garde son fichier source : sans
+      // ca, un refus transitoire perd definitivement un upload de plusieurs GB.
+      const decision = decideExit({
+        exitCode,
+        stderr: stderrChunks.join(''),
+        cudaRetries: job.cudaRetries ?? 0,
+        maxCudaRetries: MAX_CUDA_RETRIES,
+        inputExists: existsSync(job.inputPath),
+      })
+      if (decision.kind === 'requeue') {
+        if (decision.consumesCudaRetry) job.cudaRetries = (job.cudaRetries ?? 0) + 1
         job.status = 'queued'
         job.progress = { percent: 0, outTimeSeconds: 0, fps: 0, speed: '0x', frame: 0 }
-        // Backoff croissant, plafonne a 5 min: un CUDA OOM echoue en moins d'une
-        // seconde, donc sans attente les 10 relances seraient brulees en 10 s
-        // alors que la memoire met des heures a revenir.
-        const backoffMs = Math.min(30_000 * job.cudaRetries, 300_000)
-        job.nextAttemptAt = Date.now() + backoffMs
-        job.queueReason =
-          `CUDA OOM, relance ${job.cudaRetries}/${MAX_CUDA_RETRIES} dans ${Math.round(backoffMs / 1000)}s`
+        job.nextAttemptAt = Date.now() + decision.delayMs
+        job.queueReason = decision.reason
         job.startedAt = undefined
         job.finishedAt = undefined
         job.output = undefined
-        console.warn(`[job ${job.id}] CUDA OOM -> remis en queue (${job.cudaRetries}/${MAX_CUDA_RETRIES})`)
+        console.warn(`[job ${job.id}] remis en queue : ${decision.reason}`)
       } else {
         job.status = 'failed'
-        job.error = `ffmpeg exit code ${exitCode}\n${stderr.slice(-2000)}`
-        if (isCudaOom) {
-          job.error =
-            `abandon apres ${retries} relances sur CUDA OOM (memoire unifiee saturee ` +
-            `par les autres charges GPU)\n${job.error}`
-        }
+        job.error = decision.kind === 'failed' ? decision.error : `ffmpeg exit code ${exitCode}`
         console.error(`[job ${job.id}] failed:`, job.error.slice(0, 500))
       }
     }

@@ -6,7 +6,8 @@
   "main": "src/main.ts",
   "scripts": {
     "start": "bun run src/main.ts",
-    "dev": "bun --watch src/main.ts"
+    "dev": "bun --watch src/main.ts",
+    "test": "bun test"
   },
   "dependencies": {
     "hono": "^4.6.13",
