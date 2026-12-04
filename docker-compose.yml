@@ -27,6 +27,15 @@ services:
       # 12 h: le TTL doit couvrir la duree du DOWNLOAD de l'output, pas celle du
       # transcode (24 GB a 1.4 MB/s = ~5 h). Cf. commentaire dans app/src/jobs.ts.
       JOB_TTL_MINUTES: "720"
+      # Plafond NVENC GLOBAL a un encodage (2026-12-04, decision de l'utilisateur) :
+      # le ffmpeg de l'API passe par le garde nvenc-guard de l'HOTE, qui prend
+      # l'unique verrou /run/lock/nvenc/slot.1 partage avec le pipe SSH, puis exec
+      # le vrai ffmpeg de l'image. TIMEOUT 0 : GPU pris -> refus 75 immediat, et
+      # l'application remet le job en file (app/src/exitPolicy.ts) au lieu de le
+      # laisser « running » a 0 % pendant l'attente.
+      FFMPEG_BIN: /opt/nvenc-guard/ffmpeg
+      NVENC_GUARD_REAL: /usr/local/bin/ffmpeg
+      NVENC_GUARD_TIMEOUT: "0"
     ports:
       # Bind sur localhost uniquement - le waker proxy depuis .31:8000 vers 127.0.0.1:8001
       - "127.0.0.1:8001:8001"
@@ -37,6 +46,22 @@ services:
       # Cf. serveLocalOutput() dans waker/src/main.ts pour le pourquoi.
       # UID 1000 des deux cotes: "transcoder" dans le container == "pablo" sur l'host.
       - ${DATA_HOST_DIR:-/home/pablo/transcode-data}:/data
+      # Verrou NVENC et garde de l'hote (2026-12-04). create_host_path: false est
+      # INDISPENSABLE : sans lui, un /run/lock/nvenc absent de l'hote (regle
+      # tmpfiles non jouee) serait cree vide par Docker, le conteneur verrouillerait
+      # un fichier que le pipe SSH ne voit pas, et le plafond disparaitrait sans
+      # bruit. Avec lui, le conteneur refuse de demarrer.
+      - type: bind
+        source: /run/lock/nvenc
+        target: /run/lock/nvenc
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /usr/local/bin/ffmpeg
+        target: /opt/nvenc-guard/ffmpeg
+        read_only: true
+        bind:
+          create_host_path: false
     # Acces GPU via nvidia-container-toolkit + CDI (Docker 29+)
     deploy:
       resources:
